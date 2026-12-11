@@ -410,6 +410,17 @@ async function run() {
   check(n === 5, `Quick Quiz runs its 5 questions (ran ${n})`);
   await until(() => doc().getElementById("btn-review"), 20000, "result screen");
   check(true, "bank-backed quiz reaches its result screen");
+
+  /* -------------------- synced deployment gate ------------------------ */
+  section("Code access screen");
+  const loginFrame = document.createElement('iframe');
+  loginFrame.title = 'sync access under test';
+  loginFrame.src = '../index.html?sync=1#/home';
+  document.body.appendChild(loginFrame);
+  await until(() => loginFrame.contentDocument?.getElementById('access-form'), 15000, 'access-code screen');
+  check(!!loginFrame.contentDocument.getElementById('access-code'), 'synced app asks for a private access code');
+  check(!loginFrame.contentDocument.querySelector('.bottom-nav:not(:empty)') || loginFrame.contentDocument.body.classList.contains('no-nav'), 'practice navigation stays hidden until sign-in');
+  loginFrame.remove();
 }
 
 run()

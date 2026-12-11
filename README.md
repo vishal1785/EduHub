@@ -1,10 +1,12 @@
 # Learn Splash
 
-**Version 4.2**
+**Version 5.0**
 
 A mobile-first, offline-capable practice app for Grade 7 CBSE - Maths, Science, SST,
-English, Hindi, German and ICT. Vanilla HTML/CSS/JS, no build step, no backend, no
-login. All progress is stored locally in the browser (IndexedDB).
+English, Hindi, German and ICT. Vanilla HTML/CSS/JS with no frontend build step.
+The Vercel app uses a private family access code and Neon Postgres to sync
+results, unfinished quizzes, and the last page across devices. IndexedDB keeps
+an offline copy after first sign-in. No email or phone number is used.
 
 ### Books this is built against
 
@@ -65,12 +67,12 @@ Alternatives if you don't have Python: `npx serve` (needs Node.js), or the
 > screen instead of your edit. Any worker left over from an earlier version is
 > torn down automatically on the next localhost load. To exercise offline
 > behaviour locally, serve the app from your machine's LAN IP rather than
-> `localhost`; that path registers normally, as does GitHub Pages.
+> `localhost`; that path registers normally on Vercel.
 
 > Opening `index.html` directly by double-clicking it will show a "Couldn't
 > load app data" message in most browsers - this is expected and is explained
-> on-screen. Always use a local server for local testing. **GitHub Pages
-> always works correctly** because it serves files over `https://`.
+> on-screen. Always use a local server for local testing. The synced app is
+> served from Vercel over `https://`.
 
 ---
 
@@ -96,7 +98,10 @@ learn-splash/
 │   ├── syllabus.json       # Chapter list per subject - edit this to add/remove chapters
 │   ├── questions.json      # The question bank - edit this to add questions
 │   └── config.json         # Tunable thresholds & mock-test question counts
-├── vercel.json           # Static hosting + cache headers for Vercel
+├── api/                  # Vercel Functions: code session + profile sync
+├── server/               # Shared API helpers (not HTTP routes)
+├── db/schema.sql         # Neon Postgres schema
+├── vercel.json           # Cache headers for static assets and API
 ├── icons/
 │   ├── icon.svg            # Source of truth for the app icon
 │   ├── icon-192.png        # Rasterised from icon.svg - do not edit directly
@@ -113,9 +118,11 @@ learn-splash/
 
 ## 3. How storage works
 
-Everything is stored in **IndexedDB** (not `localStorage`, per the brief) inside
-`js/storage.js`, which is the *only* file that talks to IndexedDB directly.
-Three object stores:
+The Vercel deployment stores the shared profile in **Neon Postgres**.
+`js/storage.js` is still the only IndexedDB abstraction and keeps an offline
+copy on each device. Version 5 uses a new `learnSplashSyncDB`; the old
+`class7PracticeDB` is neither read nor deleted. This is an intentional fresh
+start. There are four local object stores:
 
 - **`attempts`** - one record per completed quiz (score, answers, timestamps).
   This is the single source of truth; nothing else duplicates this data.
@@ -142,8 +149,9 @@ Three object stores:
 - **`settings`** - small key/value flags: the student's name (`studentName`),
   whether the welcome screen has been dealt with (`onboarded`), and a progress
   cache.
+- **`outbox`** - operations saved while offline and uploaded after reconnecting.
 
-  On first run the app opens on a **welcome screen** asking for the student's
+  On first run, enter the family access code; then the app opens on a **welcome screen** asking for the student's
   name, which is then used to greet them on Home ("Hi, Aarav! 👋"). Skipping is
   allowed - the name is a nicety, not a login - and skipping still marks
   onboarding done so the screen is not shown again. The name can be changed
@@ -428,7 +436,27 @@ collapsing into one run-on line.
 
 ### Vercel (primary)
 
-The repo is a plain static site with no build step, so Vercel serves it as-is.
+The browser app remains plain static files. Vercel also runs the `api/`
+functions and installs the locked `pg` dependency for them.
+
+1. Add **Neon Postgres** to this Vercel project from Vercel Marketplace.
+2. Run `db/schema.sql` in Neon's SQL editor. The schema creates one shared profile.
+3. In Vercel project settings, set `LEARN_SPLASH_ACCESS_CODE` to a unique random
+   code of at least 16 characters. Keep it private. Neon supplies `DATABASE_URL`.
+4. Redeploy after the environment variables are set. Open the Vercel URL and
+   enter the same code on each device. There is no email or phone login.
+
+Changing `LEARN_SPLASH_ACCESS_CODE` invalidates old sessions on their next API
+request. Share the new code only with the devices that should regain access.
+
+For local API testing, use `vercel dev`, provide the two variables in a local
+ignored `.env.local`, and open `http://localhost:3000/?sync=1`. Without `?sync=1`,
+localhost uses the offline-only development mode so the browser suites can run
+without a database. Do not use `serve.py` to test cross-device sync: it serves
+only static files.
+
+`vercel.json` sets `/api/*` to `no-store`; the service worker bypasses those
+paths. Static assets still use revalidation headers.
 `vercel.json` sets the cache headers that matter: `js/`, `css/`, `data/`,
 `index.html`, `manifest.json` and `service-worker.js` are all sent with
 `max-age=0, must-revalidate`.
@@ -454,29 +482,13 @@ Pushing to the connected branch deploys automatically.
    it from the new URL - an installed PWA is tied to the origin it came from,
    so it will not follow the rename.
 
-### GitHub Pages (alternative)
+### GitHub Pages
 
-1. Create a new **public** GitHub repository, e.g. `learn-splash`.
-2. From inside the `class7-practice` folder:
-   ```bash
-   git init
-   git add .
-   git commit -m "Initial version of Learn Splash"
-   git branch -M main
-   git remote add origin https://github.com/<your-username>/learn-splash.git
-   git push -u origin main
-   ```
-3. On GitHub: go to **Settings → Pages**.
-4. Under **Source**, choose **Deploy from a branch**, branch `main`, folder `/ (root)`. Save.
-5. After a minute, your app will be live at:
-   `https://<your-username>.github.io/learn-splash/`
-
-Any time you edit `data/questions.json` or `data/syllabus.json`, just commit
-and push - GitHub Pages redeploys automatically within a minute or two.
-
-To install it like an app on your son's phone: open the GitHub Pages link in
-Chrome/Safari, then use "Add to Home Screen" (this works because of
-`manifest.json` + `service-worker.js`).
+GitHub Pages cannot run the `/api` functions. A Pages copy runs in local-only
+mode and **does not share progress**. Use the Vercel URL as the canonical
+install and bookmark URL. Add future chapters in `data/syllabus.json` and
+questions in `data/questions.json`, then deploy the updated static files;
+the shared results remain in Postgres.
 
 ### Updating a device that is already installed
 
@@ -544,22 +556,20 @@ browser and export at 192 and 512, or use any SVG-to-PNG tool.
 
 ## 10. Backup & restore
 
-Since there's no server/database, **all progress lives only in the browser
-that was used**. Use **More → Export Data** regularly (especially before
-clearing browser data, switching browsers, or moving to a new device) to
-download a JSON backup. **More → Import Data** restores it - after a
-confirmation prompt, since it overwrites what's currently stored.
+**More → Export Data** downloads a JSON backup. The synced deployment starts
+with an empty profile and does not import old backups. The local-only
+development mode retains the existing Import Data flow.
 
 ---
 
 ## 11. Tests
 
-There is no build step and no Node runtime in this project, so the tests run
-**in a real browser against the real ES modules** - the same code path the app
-itself uses. One command runs everything:
+The browser app has no build step. Its suites run **in a real browser against
+the real ES modules**. The API also has Node tests. Run both:
 
 ```bash
 python tests/run.py
+npm test
 ```
 
 It runs a static pre-flight, then starts a local server and drives headless
@@ -602,14 +612,14 @@ dumps the DOM while the app is still waiting on IndexedDB.)
   trip, and backwards compatibility with attempts saved before questions were
   embedded.
 
-**`tests/storage.html` - 31 checks.** Exercises `js/storage.js` against real
+**`tests/storage.html` - 37 checks.** Exercises `js/storage.js` against real
 IndexedDB, and exists mainly to guard two regressions that both shipped once:
 that finishing several quizzes leaves several attempts in history (not one), and
 that an in-progress Mid-Term Mock survives starting a Quick 10, a chapter
 practice and a weak-area quiz - keeping its answers, its id and its exact
 question order. Also covers per-type clearing and an export/import round trip.
 
-**`tests/smoke.html` - 63 checks.** Drives the actual app inside an iframe.
+**`tests/smoke.html` - 65 checks.** Drives the actual app inside an iframe.
 Three of those checks read *computed* style rather than text, because a stale
 or missing stylesheet renders correct markup with no styling at all - which
 looks broken to a human but passes every text-based assertion. It covers

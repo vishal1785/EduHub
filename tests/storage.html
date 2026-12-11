@@ -197,6 +197,36 @@ async function main() {
     "restored attempts still carry their embedded questions, so Review works after a restore");
 
   await storage.resetAllData();
+
+  /* --------------- 7. fresh synced profile and durable outbox -------- */
+  section("Fresh profile and offline sync queue");
+  const legacy = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('class7PracticeDB', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('attempts', { keyPath: 'id' });
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise((resolve, reject) => {
+    const transaction = legacy.transaction('attempts', 'readwrite');
+    transaction.objectStore('attempts').put({ id: 'old-device-attempt', total: 1 });
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error);
+  });
+  check((await storage.getAttempts()).length === 0, 'old device history is not imported into the fresh profile');
+  legacy.close();
+
+  storage.enableSync(0, []);
+  const queuedMock = quizEngine.buildMockTest(content, config.midTermMock || {});
+  await storage.saveActiveQuiz(queuedMock);
+  check((await storage.getOutbox()).some(op => op.kind === 'active' && op.quizType === 'mock'), 'unfinished mock is queued for sync');
+  for (const q of quizEngine.questionsOf(queuedMock, questions)) quizEngine.answerQuestion(queuedMock, q, q.answer);
+  quizEngine.finalizeQuiz(queuedMock);
+  const completed = await storage.finishQuiz(queuedMock);
+  check((await storage.getAttempt(completed.id))?.id === completed.id, 'finished mock is stored locally');
+  check((await storage.getActiveQuiz('mock')) === null, 'finishing removes only the mock slot');
+  check((await storage.getOutbox()).some(op => op.kind === 'finish' && op.value.id === completed.id), 'result and slot removal share one queued finish operation');
+  await storage.clearLocalProfile();
+  check((await storage.getOutbox()).length === 0 && (await storage.getAttempts()).length === 0, 'sign-out clears only the fresh local profile');
 }
 
 main()

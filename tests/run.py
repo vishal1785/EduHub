@@ -263,6 +263,8 @@ def preflight():
 
     # 5. The service worker must precache every app file, and nothing missing.
     sw = io.open(os.path.join(REPO, "service-worker.js"), encoding="utf-8").read()
+    if not re.search(r"pathname\.startsWith\(['\"]\/api\/['\"]\)\) return;", sw):
+        problems.append("service-worker.js must bypass /api/ requests without caching them")
     listed = set(re.findall(r'"\./([^"]*)"', sw))
     on_disk = set()
     for sub_dir in ("js", "css", "data"):

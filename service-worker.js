@@ -27,7 +27,7 @@
  * ---------------------------------------------------------------------
  */
 
-const CACHE_NAME = "learn-splash-v13";
+const CACHE_NAME = "learn-splash-v14";
 
 // Paths are relative to this file's location, so this works whether the
 // app is served from a domain root or a GitHub Pages project subpath.
@@ -40,6 +40,7 @@ const PRECACHE_PATHS = [
   "./css/style.css",
   "./js/app.js",
   "./js/storage.js",
+  "./js/sync.js",
   "./js/quiz.js",
   "./js/generators.js",
   "./js/progress.js",
@@ -77,6 +78,8 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
+  // Account data must never be returned from the offline shell cache.
+  if (new URL(req.url).pathname.startsWith('/api/')) return;
 
   // Only handle same-origin requests; let everything else pass through untouched.
   if (new URL(req.url).origin !== self.location.origin) return;

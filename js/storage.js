@@ -14,6 +14,7 @@
  *                 rather than being the quiz itself - the store's own key
  *                 must never overwrite the quiz's id (see saveAttempt).
  *   settings    - simple key/value app settings (e.g. onboarding flags)
+ *   outbox      - durable operations waiting for the server
  *
  * Progress and "weak areas" are intentionally NOT stored separately.
  * They are derived from `attempts` on demand (see progress.js) so that
@@ -21,14 +22,14 @@
  * ---------------------------------------------------------------------
  */
 
-// Deliberately NOT renamed with the app. The database name is the address
-// of everything already saved on a device; changing it would orphan every
-// attempt the student has built up and look exactly like data loss.
-const DB_NAME = "class7PracticeDB";
+// Version 5 intentionally starts an empty synced profile. The previous
+// class7PracticeDB remains on the device, untouched and unread.
+const DB_NAME = "learnSplashSyncDB";
 const DB_VERSION = 1;
 const STORE_ATTEMPTS = "attempts";
 const STORE_ACTIVE_QUIZ = "activeQuiz";
 const STORE_SETTINGS = "settings";
+const STORE_OUTBOX = "outbox";
 
 let dbPromise = null;
 
@@ -60,6 +61,9 @@ function openDB() {
       if (!db.objectStoreNames.contains(STORE_SETTINGS)) {
         db.createObjectStore(STORE_SETTINGS, { keyPath: "key" });
       }
+      if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+        db.createObjectStore(STORE_OUTBOX, { keyPath: "id" });
+      }
     };
 
     request.onsuccess = (event) => resolve(event.target.result);
@@ -89,6 +93,58 @@ function generateId(prefix = "attempt") {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+let syncEnabled = false;
+let applyingRemote = false;
+let syncEpoch = 0;
+let operationSequence = 0;
+const revisions = new Map();
+
+function syncOperation(kind, fields = {}) {
+  return { id: generateId('op'), order: Date.now() * 1000 + (operationSequence++ % 1000), kind, epoch: syncEpoch, ...fields };
+}
+function signalChange() {
+  if (syncEnabled && !applyingRemote) window.dispatchEvent(new Event('learn-splash-change'));
+}
+async function writeWithOperation(storeName, action, operation) {
+  const db = await openDB();
+  const names = operation && syncEnabled && !applyingRemote ? [storeName, STORE_OUTBOX] : [storeName];
+  const transaction = db.transaction(names, 'readwrite');
+  const store = transaction.objectStore(storeName);
+  action(store);
+  if (names.length > 1) transaction.objectStore(STORE_OUTBOX).put(operation);
+  await new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+  signalChange();
+}
+async function queueOperation(op) {
+  if (!syncEnabled || applyingRemote) return;
+  const db = await openDB();
+  await reqToPromise(tx(db, STORE_OUTBOX, 'readwrite').put(op));
+  signalChange();
+}
+async function getOutbox() {
+  const db = await openDB();
+  const records = await reqToPromise(tx(db, STORE_OUTBOX).getAll());
+  return records.sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+async function removeOutbox(id) {
+  const db = await openDB();
+  await reqToPromise(tx(db, STORE_OUTBOX, 'readwrite').delete(id));
+}
+function enableSync(epoch = 0, serverRevisions = []) {
+  syncEpoch = epoch;
+  revisions.clear();
+  for (const row of serverRevisions) revisions.set(row.quizType, row.revision);
+  syncEnabled = true;
+}
+function disableSync() { syncEnabled = false; }
+function setSyncEpoch(epoch) { syncEpoch = epoch; }
+function getRevision(type) { return revisions.get(type) || 0; }
+function setRevision(type, revision) { revisions.set(type, revision); }
+
 /* ----------------------------- ATTEMPTS ----------------------------- */
 
 /**
@@ -108,10 +164,26 @@ function isReservedId(id) {
  * generated. Returns the saved attempt.
  */
 async function saveAttempt(attempt) {
-  const db = await openDB();
   const record = { ...attempt, id: isReservedId(attempt.id) ? generateId("attempt") : attempt.id };
-  const store = tx(db, STORE_ATTEMPTS, "readwrite");
-  await reqToPromise(store.put(record));
+  await writeWithOperation(STORE_ATTEMPTS, store => store.put(record), syncOperation('attempt', { value: record }));
+  return record;
+}
+
+/** Save a result and retire its active slot as one IndexedDB transaction. */
+async function finishQuiz(attempt) {
+  const record = { ...attempt, id: isReservedId(attempt.id) ? generateId('attempt') : attempt.id };
+  const db = await openDB();
+  const stores = syncEnabled && !applyingRemote ? [STORE_ATTEMPTS, STORE_ACTIVE_QUIZ, STORE_OUTBOX] : [STORE_ATTEMPTS, STORE_ACTIVE_QUIZ];
+  const transaction = db.transaction(stores, 'readwrite');
+  transaction.objectStore(STORE_ATTEMPTS).put(record);
+  transaction.objectStore(STORE_ACTIVE_QUIZ).delete(slotKey(record.quizType));
+  if (stores.includes(STORE_OUTBOX)) transaction.objectStore(STORE_OUTBOX).put(syncOperation('finish', { quizType: record.quizType, baseRevision: getRevision(record.quizType), value: record }));
+  await new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+  signalChange();
   return record;
 }
 
@@ -137,16 +209,12 @@ async function getAttempt(id) {
 
 /** Delete a single attempt by id (used sparingly; mainly for data hygiene). */
 async function deleteAttempt(id) {
-  const db = await openDB();
-  const store = tx(db, STORE_ATTEMPTS, "readwrite");
-  await reqToPromise(store.delete(id));
+  await writeWithOperation(STORE_ATTEMPTS, store => store.delete(id), syncOperation('reset'));
 }
 
 /** Remove every attempt. Used by "Reset progress". */
 async function clearAttempts() {
-  const db = await openDB();
-  const store = tx(db, STORE_ATTEMPTS, "readwrite");
-  await reqToPromise(store.clear());
+  await writeWithOperation(STORE_ATTEMPTS, store => store.clear(), syncOperation('reset'));
 }
 
 /* ---------------------------- ACTIVE QUIZ ---------------------------- */
@@ -185,15 +253,13 @@ function unwrapActive(record) {
 }
 
 async function saveActiveQuiz(quizState) {
-  const db = await openDB();
   const record = {
     id: slotKey(quizState.quizType),
     quizType: quizState.quizType,
     savedAt: new Date().toISOString(),
     quiz: quizState,
   };
-  const store = tx(db, STORE_ACTIVE_QUIZ, "readwrite");
-  await reqToPromise(store.put(record));
+  await writeWithOperation(STORE_ACTIVE_QUIZ, store => store.put(record), syncOperation('active', { quizType: quizState.quizType, baseRevision: getRevision(quizState.quizType), value: quizState }));
   return quizState;
 }
 
@@ -233,9 +299,11 @@ async function clearActiveQuiz(quizType = null) {
     const dropSlot = reqToPromise(store.delete(slotKey(quizType)));
     const dropLegacy = reqToPromise(store.delete("current"));
     await Promise.all([dropSlot, dropLegacy]);
+    await queueOperation(syncOperation('clearActive', { quizType, baseRevision: getRevision(quizType) }));
     return;
   }
   await reqToPromise(store.clear());
+  if (syncEnabled && !applyingRemote) for (const type of ['practice', 'quick10', 'mock', 'weak']) await queueOperation(syncOperation('clearActive', { quizType: type, baseRevision: getRevision(type) }));
 }
 
 /* ----------------------------- SETTINGS ------------------------------ */
@@ -251,6 +319,7 @@ async function setSetting(key, value) {
   const db = await openDB();
   const store = tx(db, STORE_SETTINGS, "readwrite");
   await reqToPromise(store.put({ key, value }));
+  if (key === 'studentName') await queueOperation(syncOperation('name', { value: String(value || '').slice(0, 24) }));
 }
 
 /* ----------------------------- PROGRESS ------------------------------ */
@@ -306,14 +375,56 @@ async function importData(data) {
 
 /** Wipe everything: attempts, active quiz, cached progress, streak. */
 async function resetAllData() {
-  await clearAttempts();
-  await clearActiveQuiz();
-  await setSetting("progressCache", null);
-  await setSetting("streak", null);
+  if (syncEnabled && !applyingRemote) await queueOperation(syncOperation('reset'));
+  applyingRemote = true;
+  try {
+    await clearAttempts();
+    await clearActiveQuiz();
+    await setSetting("progressCache", null);
+    await setSetting("streak", null);
+  } finally { applyingRemote = false; }
+}
+
+async function applyRemote(snapshot) {
+  const pending = await getOutbox();
+  if (pending.some(op => op.kind === 'reset')) return;
+  applyingRemote = true;
+  try {
+    syncEpoch = snapshot.epoch;
+    const pendingAttemptIds = new Set(pending.filter(op => op.kind === 'attempt' || op.kind === 'finish').map(op => op.value.id));
+    const pendingSlots = new Set(pending.filter(op => op.kind === 'active' || op.kind === 'clearActive').map(op => op.quizType));
+    for (const row of snapshot.active) if (!pendingSlots.has(row.quizType)) setRevision(row.quizType, row.revision);
+    const local = await getAttempts();
+    const remoteIds = new Set(snapshot.attempts.map(a => a.id));
+    for (const attempt of local) if (!remoteIds.has(attempt.id) && !pendingAttemptIds.has(attempt.id)) await deleteAttempt(attempt.id);
+    for (const attempt of snapshot.attempts) if (!pendingAttemptIds.has(attempt.id)) await saveAttempt(attempt);
+    for (const type of ['practice', 'quick10', 'mock', 'weak']) {
+      if (pendingSlots.has(type)) continue;
+      const remote = snapshot.active.find(row => row.quizType === type);
+      if (remote?.quiz) await saveActiveQuiz(remote.quiz);
+      else await clearActiveQuiz(type);
+    }
+    if (!pending.some(op => op.kind === 'name')) await setSetting('studentName', snapshot.name);
+    if (!pending.some(op => op.kind === 'route')) await setSetting('lastRoute', snapshot.route);
+  } finally { applyingRemote = false; }
+}
+
+async function clearLocalProfile() {
+  applyingRemote = true;
+  try {
+    await clearAttempts();
+    await clearActiveQuiz();
+    const db = await openDB();
+    await reqToPromise(tx(db, STORE_OUTBOX, 'readwrite').clear());
+    await setSetting('studentName', '');
+    await setSetting('onboarded', false);
+    await setSetting('lastRoute', '#/home');
+  } finally { applyingRemote = false; disableSync(); }
 }
 
 export const storage = {
   saveAttempt,
+  finishQuiz,
   getActiveQuizzes,
   getAttempts,
   getAttempt,
@@ -329,4 +440,15 @@ export const storage = {
   exportData,
   importData,
   resetAllData,
+  getOutbox,
+  removeOutbox,
+  queueOperation,
+  syncOperation,
+  enableSync,
+  disableSync,
+  setSyncEpoch,
+  getRevision,
+  setRevision,
+  applyRemote,
+  clearLocalProfile,
 };

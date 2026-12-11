@@ -9,6 +9,7 @@
  */
 
 import { storage } from "./storage.js";
+import { sync } from "./sync.js";
 import { quizEngine } from "./quiz.js";
 import { hasGenerator, unknownFamilies } from "./generators.js";
 import { progressEngine } from "./progress.js";
@@ -34,6 +35,8 @@ const DATA = {
  */
 let studentName = "";
 let onboarded = false;
+let accountReady = false;
+function syncLabel() { return sync.status() === 'synced' ? 'Synced' : 'Saved on this device'; }
 
 /** Longest name we will store - keeps the greeting on one line. */
 const MAX_NAME_LENGTH = 24;
@@ -173,6 +176,11 @@ async function renderRoute() {
   if (!dataReady) return;
   let { name, param } = currentRoute();
 
+  if (!accountReady && !sync.isLocal()) {
+    document.body.classList.add('no-nav');
+    return renderAccess();
+  }
+
   // Until the welcome screen has been dealt with, it is the only screen.
   if (!onboarded && name !== "welcome") {
     return navigate("#/welcome");
@@ -184,6 +192,14 @@ async function renderRoute() {
 
   // The welcome screen hides the bottom nav so it has one obvious next step.
   document.body.classList.toggle("no-nav", name === "welcome");
+
+  if (['home', 'practice', 'tests', 'progress', 'more', 'subject', 'chapter', 'quiz', 'result', 'review'].includes(name) && !sync.isLocal()) {
+    const route = location.hash;
+    if (route !== await storage.getSetting('lastRoute', '#/home')) {
+      await storage.setSetting('lastRoute', route);
+      await storage.queueOperation(storage.syncOperation('route', { value: route }));
+    }
+  }
 
   updateBottomNav(name);
   window.scrollTo(0, 0);
@@ -207,6 +223,36 @@ async function renderRoute() {
     console.error(err);
     renderCrashState(err);
   }
+}
+
+function renderAccess(message = '') {
+  appEl.innerHTML = `
+    <div class="welcome"><div class="welcome-inner">
+      <img class="welcome-logo" src="icons/icon-192.png" alt="" width="76" height="76" />
+      <h1>Learn Splash</h1>
+      <p class="welcome-sub">Enter your family access code to continue your practice on this device.</p>
+      <form id="access-form">
+        <label class="sr-only" for="access-code">Access code</label>
+        <input class="text-input" id="access-code" type="password" autocomplete="off" required minlength="16" placeholder="Access code" />
+        <button class="btn-primary" type="submit">Continue</button>
+      </form>
+      <p class="welcome-note" id="access-message" role="status">${escapeHtml(message)}</p>
+    </div></div>`;
+  document.getElementById('access-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const button = e.currentTarget.querySelector('button');
+    button.disabled = true;
+    try {
+      await sync.login(document.getElementById('access-code').value);
+      accountReady = true;
+      await loadStudent();
+      location.hash = onboarded ? (await storage.getSetting('lastRoute', '#/home')) : '#/welcome';
+      await renderRoute();
+    } catch (error) {
+      document.getElementById('access-message').textContent = error.message;
+      button.disabled = false;
+    }
+  });
 }
 
 function renderCrashState(err) {
@@ -245,7 +291,7 @@ function renderWelcome() {
         <button class="btn-primary" id="btn-welcome-start" type="button" disabled>Get Started</button>
         <button class="welcome-skip" id="btn-welcome-skip" type="button">Skip for now</button>
 
-        <p class="welcome-note">Everything stays on this device — no account needed.</p>
+        <p class="welcome-note">Your practice is saved here and synced when online.</p>
       </div>
     </div>`;
 
@@ -657,8 +703,7 @@ async function renderQuiz(quizType) {
 
   async function finishQuiz() {
     quizEngine.finalizeQuiz(activeQuiz);
-    const saved = await storage.saveAttempt(activeQuiz);
-    await storage.clearActiveQuiz(activeQuiz.quizType);
+    const saved = await storage.finishQuiz(activeQuiz);
     navigate(`#/result/${encodeURIComponent(saved.id)}`);
   }
 
@@ -883,15 +928,15 @@ async function renderMore() {
         <div class="info"><div class="title">Export Data</div><div class="desc">Download a backup of all progress as a JSON file</div></div>
       </button>
 
-      <label class="settings-item" style="cursor:pointer;">
+      ${sync.isLocal() ? `<label class="settings-item" style="cursor:pointer;">
         <span class="emoji">⬆️</span>
         <div class="info"><div class="title">Import Data</div><div class="desc">Restore progress from a backup file</div></div>
         <input type="file" accept="application/json" id="import-file" class="sr-only" />
-      </label>
+      </label>` : ''}
 
       <button class="settings-item danger" id="btn-reset" style="width:100%;text-align:left;">
         <span class="emoji">🗑️</span>
-        <div class="info"><div class="title">Reset Progress</div><div class="desc">Permanently delete all attempts and progress on this device</div></div>
+        <div class="info"><div class="title">Reset Progress</div><div class="desc">Delete results on all signed-in devices after sync</div></div>
       </button>
 
       <div class="section-title">You</div>
@@ -902,6 +947,10 @@ async function renderMore() {
       </button>
 
       <div class="section-title">App</div>
+      ${sync.isLocal() ? '' : `<div class="card" id="sync-state" role="status">${syncLabel()}</div>
+      <button class="settings-item" id="btn-signout" style="width:100%;text-align:left;">
+        <span class="emoji">🚪</span><div class="info"><div class="title">Sign out</div><div class="desc">Remove this device's saved copy</div></div>
+      </button>`}
 
       <button class="settings-item" id="btn-update" style="width:100%;text-align:left;">
         <span class="emoji">🔄</span>
@@ -910,8 +959,8 @@ async function renderMore() {
 
       <div class="section-title">About</div>
       <div class="card" style="font-size:0.85rem;color:var(--ink-soft);line-height:1.6;">
-        Learn Splash v${escapeHtml(String(DATA.config.appVersion || "4.2"))}<br />
-        All your data stays on this device — nothing is sent anywhere.<br />
+        Learn Splash v${escapeHtml(String(DATA.config.appVersion || "5.0"))}<br />
+        ${sync.isLocal() ? 'Practice is stored on this device.' : 'Practice syncs across devices when online.'}<br />
         Use <strong>Export Data</strong> regularly to keep a backup, especially before clearing browser data.
       </div>
     </div>`;
@@ -920,7 +969,17 @@ async function renderMore() {
   document.getElementById("btn-reset").addEventListener("click", resetDataFlow);
   document.getElementById("btn-update").addEventListener("click", updateAppFlow);
   document.getElementById("btn-name").addEventListener("click", changeNameFlow);
-  document.getElementById("import-file").addEventListener("change", importDataFlow);
+  document.getElementById("import-file")?.addEventListener("change", importDataFlow);
+  document.getElementById('btn-signout')?.addEventListener('click', async () => {
+    if (!navigator.onLine) return showToast('Connect to the internet before signing out.');
+    if ((await storage.getOutbox()).length) return showToast('Connect to sync your latest work before signing out.');
+    try {
+      await sync.logout();
+      accountReady = false;
+      location.hash = '#/login';
+      renderRoute();
+    } catch { showToast('Could not sign out. Please try again online.'); }
+  });
 }
 
 /**
@@ -1043,7 +1102,7 @@ async function importDataFlow(e) {
 async function resetDataFlow() {
   const ok = await confirmDialog({
     title: "Reset all progress?",
-    message: "This permanently deletes every test result and progress record on this device. This can't be undone. Consider exporting a backup first.",
+    message: "This permanently deletes every test result and unfinished quiz on all signed-in devices after sync. This can't be undone. Consider exporting a backup first.",
     okLabel: "Delete Everything",
   });
   if (!ok) return;
@@ -1080,9 +1139,13 @@ async function init() {
     return;
   }
 
-  await loadStudent();
+  appEl.innerHTML = '<div class="screen"><div class="empty-state"><div class="title">Opening your practice…</div></div></div>';
+  window.__APP_READY = true;
+  const session = await sync.start();
+  accountReady = sync.isLocal() || !!session.signedIn;
+  if (accountReady) await loadStudent();
 
-  if (!location.hash) location.hash = onboarded ? "#/home" : "#/welcome";
+  if (!location.hash) location.hash = accountReady ? (onboarded ? (await storage.getSetting('lastRoute', '#/home')) : '#/welcome') : '#/login';
   window.addEventListener("hashchange", renderRoute);
   await renderRoute();
 
@@ -1091,6 +1154,20 @@ async function init() {
 
   registerServiceWorker();
 }
+
+window.addEventListener('learn-splash-synced', async () => {
+  if (!accountReady || !dataReady || currentRoute().name === 'quiz') return;
+  await loadStudent();
+  if (currentRoute().name === 'home' || currentRoute().name === 'progress' || currentRoute().name === 'tests') renderRoute();
+  else if (currentRoute().name === 'more') {
+    const label = document.getElementById('sync-state');
+    if (label) label.textContent = syncLabel();
+  }
+});
+window.addEventListener('learn-splash-change', () => {
+  const label = document.getElementById('sync-state');
+  if (label) label.textContent = syncLabel();
+});
 
 /** Local dev servers, where caching an old copy of the app only gets in the way. */
 function isLocalhost() {
